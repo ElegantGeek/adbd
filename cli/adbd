@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""adbd - thin onboarding CLI for ADBD / AltDusB wireless ADB.
+
+Only performs onboarding: status check, reconnect from archive, pairing from
+prompt text (or explicit arguments), and credential archiving. No other adb
+or device operations are executed. Python 3 stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_NO_STATE = 1
+EXIT_UNREACHABLE = 2
+EXIT_FAILED = 3
+EXIT_NEED_INFO = 4
+EXIT_NO_ADB = 5
+
+TCP_TIMEOUT = 2.0
+ADB_TIMEOUT = 30.0
+
+ARCHIVE_DIRNAME = ".adbd"
+ANDROID_DIRNAME = ".android"
+CONNECTION_FILENAME = "connection.json"
+KEY_FILES = ("adbkey", "adbkey.pub")
+
+CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
+
+PAIR_CMD_RE = re.compile(r"adb\s+pair\s+([^\s，,。；;]+)\s+(\d{6})(?!\d)")
+CONNECT_CMD_RE = re.compile(r"adb\s+connect\s+([^\s，,。；;]+)")
+
+
+class UsageError(Exception):
+    """Raised instead of argparse's default exit(2)."""
+
+
+class ArgParser(argparse.ArgumentParser):
+    def error(self, message):  # noqa: D401 - argparse hook
+        raise UsageError(message)
+
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+
+def _fmt_value(value):
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return str(value)
+
+
+def emit(payload, as_json):
+    """Print one machine-readable line: JSON object or key=value pairs."""
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+    parts = []
+    for key, value in payload.items():
+        if value is None:
+            continue
+        parts.append(f"{key}={_fmt_value(value)}")
+    print(" ".join(parts))
+
+
+# ---------------------------------------------------------------------------
+# adb / device helpers
+# ---------------------------------------------------------------------------
+
+
+def find_adb(env=None, home=None):
+    """Locate adb: PATH first, then Android SDK platform-tools locations."""
+    env = os.environ if env is None else env
+    home = Path(home) if home is not None else Path.home()
+
+    found = shutil.which("adb", path=env.get("PATH", os.defpath))
+    if found and os.path.isfile(found) and os.access(found, os.X_OK):
+        return found
+
+    roots = []
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        value = env.get(var)
+        if value:
+            roots.append(Path(value).expanduser())
+    roots.extend(
+        [
+            home / "android-sdk",
+            home / "Android" / "Sdk",
+            home / "android" / "sdk",
+            home / "Library" / "Android" / "sdk",
+            home / "sdk",
+        ]
+    )
+    for root in roots:
+        candidate = root / "platform-tools" / "adb"
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def run_adb(adb, args, timeout=ADB_TIMEOUT):
+    """Run adb with args; return (returncode, combined_output)."""
+    try:
+        proc = subprocess.run(
+            [adb, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except OSError as exc:
+        return 127, str(exc)
+    output = (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode, output
+
+
+def parse_devices(output):
+    """Parse `adb devices` output into [(serial, state), ...]."""
+    devices = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("*"):
+            continue
+        lower = line.lower()
+        if lower.startswith("list of devices"):
+            continue
+        if lower.startswith("adb server") or lower.startswith("adb:"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def connected_serial(devices, expected=None):
+    """Return the first serial in state 'device' (optionally matching expected)."""
+    for serial, state in devices:
+        if state != "device":
+            continue
+        if expected is None or serial == expected:
+            return serial
+    return None
+
+
+def list_devices(adb):
+    _rc, output = run_adb(adb, ["devices"])
+    return parse_devices(output)
+
+
+def split_host_port(token):
+    """Split 'host:port' (or '[ipv6]:port') into (host, port_int) or None."""
+    if not token:
+        return None
+    text = token.strip().strip("`'\"“”‘’")
+    text = text.rstrip(",.;，。；）)]")
+    if not text:
+        return None
+    if text.startswith("[") and "]:" in text:
+        host, port_text = text[1:].split("]:", 1)
+    elif ":" in text:
+        host, port_text = text.rsplit(":", 1)
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+    else:
+        return None
+    if not host or not port_text.isdigit():
+        return None
+    port = int(port_text)
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def parse_port(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        port = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        port = int(value.strip())
+    else:
+        return None
+    if 1 <= port <= 65535:
+        return port
+    return None
+
+
+def normalize_host(value):
+    if value is None:
+        return None
+    host = value.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or any(ch.isspace() for ch in host):
+        return None
+    return host
+
+
+def format_addr(host, port):
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+# ---------------------------------------------------------------------------
+# Prompt text parsing
+# ---------------------------------------------------------------------------
+
+
+def _extract_group_number(line):
+    """Extract a group index from a prompt line, if it carries one."""
+    match = re.search(r"第\s*(\d+)\s*(?:组|路|条|个|套)", line)
+    if match:
+        return int(match.group(1))
+    match = re.match(r"^\s*[\(（\[]?\s*(\d{1,2})\s*[\)）\]\.、:：]\s*(?!\d)", line)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"(?:配对|连接|组|线路|方案|地址)\s*[#＃]?\s*(\d+)", line)
+    if match:
+        return int(match.group(1))
+    for ch in line:
+        if ch in CIRCLED_NUMBERS:
+            return CIRCLED_NUMBERS.index(ch) + 1
+    return None
+
+
+def parse_pair_text(text):
+    """Parse altdb 'copy to AI' prompt text into ordered connection groups.
+
+    Each group is a dict:
+      host, pair_port, code (str, leading zeros kept),
+      connect_host (host for adb connect, or None if missing),
+      connect_port (int, or None if the text only has the pairing line).
+    """
+    pair_entries = []
+    connect_entries = []
+    current_num = None
+    current_kind = None
+    order = 0
+
+    def inherited_num(kind):
+        # Only continue a numbered group across kinds (e.g. numbered 配对 line
+        # followed by an unnumbered 连接 line); never let same-kind lines leak.
+        if current_num is None:
+            return None
+        if current_kind is not None and current_kind == kind:
+            return None
+        return current_num
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        line_num = _extract_group_number(line)
+        pair_matches = list(PAIR_CMD_RE.finditer(line))
+        connect_matches = list(CONNECT_CMD_RE.finditer(line))
+
+        for match in pair_matches:
+            host_port = split_host_port(match.group(1))
+            if not host_port:
+                continue
+            pair_entries.append(
+                {
+                    "host": host_port[0],
+                    "pair_port": host_port[1],
+                    "code": match.group(2),
+                    "num": line_num if line_num is not None else inherited_num("pair"),
+                    "order": order,
+                }
+            )
+            order += 1
+
+        for match in connect_matches:
+            host_port = split_host_port(match.group(1))
+            if not host_port:
+                continue
+            connect_entries.append(
+                {
+                    "host": host_port[0],
+                    "port": host_port[1],
+                    "num": line_num if line_num is not None else inherited_num("connect"),
+                    "order": order,
+                }
+            )
+            order += 1
+
+        if line_num is not None:
+            current_num = line_num
+            if pair_matches and not connect_matches:
+                current_kind = "pair"
+            elif connect_matches and not pair_matches:
+                current_kind = "connect"
+            else:
+                current_kind = None
+
+    groups = []
+    for entry in pair_entries:
+        groups.append(
+            {
+                "host": entry["host"],
+                "pair_port": entry["pair_port"],
+                "code": entry["code"],
+                "connect_host": None,
+                "connect_port": None,
+                "num": entry["num"],
+                "order": entry["order"],
+            }
+        )
+
+    used = set()
+    # 1) Match explicitly numbered connect lines with numbered pair lines.
+    for c_index, connect in enumerate(connect_entries):
+        if connect["num"] is None:
+            continue
+        for group in groups:
+            if group["num"] == connect["num"] and group["connect_port"] is None:
+                group["connect_host"] = connect["host"]
+                group["connect_port"] = connect["port"]
+                used.add(c_index)
+                break
+
+    # 2) Match remaining (unnumbered) connect lines by order: first to
+    #    unnumbered pair lines, then to any pair line still missing a port.
+    for c_index, connect in enumerate(connect_entries):
+        if c_index in used or connect["num"] is not None:
+            continue
+        target = None
+        for group in groups:
+            if group["num"] is None and group["connect_port"] is None:
+                target = group
+                break
+        if target is None:
+            for group in groups:
+                if group["connect_port"] is None:
+                    target = group
+                    break
+        if target is not None:
+            target["connect_host"] = connect["host"]
+            target["connect_port"] = connect["port"]
+            used.add(c_index)
+
+    def sort_key(group):
+        if group["num"] is not None:
+            return (0, group["num"], group["order"])
+        return (1, 0, group["order"])
+
+    groups.sort(key=sort_key)
+
+    result = []
+    for group in groups:
+        connect_port = group["connect_port"]
+        if connect_port is not None:
+            connect_host = group["connect_host"] or group["host"]
+        else:
+            connect_host = None
+        result.append(
+            {
+                "host": group["host"],
+                "pair_port": group["pair_port"],
+                "code": group["code"],
+                "connect_host": connect_host,
+                "connect_port": connect_port,
+            }
+        )
+    return result
+
+
+def tcp_reachable(host, port, timeout=TCP_TIMEOUT):
+    """Check local TCP reachability to host:port."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Archive / credential helpers
+# ---------------------------------------------------------------------------
+
+
+def archive_dir(home=None):
+    home = Path.home() if home is None else Path(home)
+    return home / ARCHIVE_DIRNAME
+
+
+def android_dir(home=None):
+    home = Path.home() if home is None else Path(home)
+    return home / ANDROID_DIRNAME
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def chmod_quiet(path, mode):
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def load_connection(archive):
+    path = archive / CONNECTION_FILENAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    host = normalize_host(data.get("host"))
+    port = parse_port(data.get("port"))
+    if not host or port is None:
+        return None
+    serial = data.get("serial")
+    if not isinstance(serial, str) or not serial.strip():
+        serial = None
+    return {"host": host, "port": port, "serial": serial}
+
+
+def restore_keys_to_android(archive, home=None):
+    """Copy archived keys into ~/.android only when missing; never overwrite."""
+    home = Path.home() if home is None else Path(home)
+    a_dir = home / ANDROID_DIRNAME
+    keys_dir = archive / "keys"
+    restored = 0
+    for name in KEY_FILES:
+        src = keys_dir / name
+        dst = a_dir / name
+        if not src.is_file():
+            continue
+        if os.path.lexists(dst):
+            continue
+        a_dir.mkdir(parents=True, exist_ok=True)
+        chmod_quiet(a_dir, 0o700)
+        shutil.copyfile(src, dst)
+        chmod_quiet(dst, 0o600)
+        restored += 1
+    return restored
+
+
+def save_credentials(adb, home, host, port, serial):
+    """Persist connection.json and keys under D; never stores pairing code."""
+    home = Path.home() if home is None else Path(home)
+    d_dir = home / ARCHIVE_DIRNAME
+    keys_dir = d_dir / "keys"
+    a_dir = home / ANDROID_DIRNAME
+
+    d_dir.mkdir(parents=True, exist_ok=True)
+    chmod_quiet(d_dir, 0o700)
+    keys_dir.mkdir(parents=True, exist_ok=True)
+    chmod_quiet(keys_dir, 0o700)
+
+    # Ensure ~/.android has keys: restore from archive first (if missing),
+    # then let adb generate them locally as a fallback.
+    missing = [n for n in KEY_FILES if not (a_dir / n).is_file()]
+    if missing:
+        restore_keys_to_android(d_dir, home)
+        missing = [n for n in KEY_FILES if not (a_dir / n).is_file()]
+    if missing and adb:
+        a_dir.mkdir(parents=True, exist_ok=True)
+        chmod_quiet(a_dir, 0o700)
+        run_adb(adb, ["keygen", str(a_dir / "adbkey")])
+
+    keys_saved = 0
+    for name in KEY_FILES:
+        src = a_dir / name
+        if not src.is_file():
+            continue
+        dst = keys_dir / name
+        shutil.copyfile(src, dst)
+        chmod_quiet(dst, 0o600)
+        keys_saved += 1
+
+    payload = {
+        "host": host,
+        "port": int(port),
+        "serial": serial,
+        "updated_at": now_iso(),
+    }
+    conn_path = d_dir / CONNECTION_FILENAME
+    conn_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    chmod_quiet(conn_path, 0o600)
+    return payload, keys_saved
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_status(adb, as_json):
+    devices = list_devices(adb)
+    serial = connected_serial(devices)
+    if serial:
+        emit({"status": "connected", "serial": serial}, as_json)
+        return EXIT_OK
+    emit({"status": "disconnected"}, as_json)
+    return EXIT_NO_STATE
+
+
+def cmd_connect(adb, as_json):
+    home = Path.home()
+    d_dir = archive_dir(home)
+    connection = load_connection(d_dir)
+    if not connection:
+        emit({"status": "error", "error": "no_connection"}, as_json)
+        return EXIT_NO_STATE
+
+    restore_keys_to_android(d_dir, home)
+
+    host = connection["host"]
+    port = connection["port"]
+    target = format_addr(host, port)
+    run_adb(adb, ["connect", target])
+
+    devices = list_devices(adb)
+    expected = connection["serial"] or target
+    serial = connected_serial(devices, expected=expected)
+    if serial is None and expected != target:
+        serial = connected_serial(devices, expected=target)
+    if serial:
+        emit(
+            {"status": "connected", "host": host, "port": port, "serial": serial},
+            as_json,
+        )
+        return EXIT_OK
+
+    emit(
+        {
+            "status": "error",
+            "error": "unreachable",
+            "host": host,
+            "port": port,
+        },
+        as_json,
+    )
+    return EXIT_UNREACHABLE
+
+
+def _direct_group(host, pair_port, code, connect_port):
+    host = normalize_host(host)
+    pair_port = parse_port(pair_port)
+    if not host or pair_port is None:
+        return None
+    if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code):
+        return None
+    if connect_port is not None and str(connect_port).strip() != "":
+        cport = parse_port(connect_port)
+        if cport is None:
+            return None
+    else:
+        cport = None
+    return {
+        "host": host,
+        "pair_port": pair_port,
+        "code": code,
+        "connect_host": host if cport is not None else None,
+        "connect_port": cport,
+    }
+
+
+def _adb_pair_succeeded(returncode, output):
+    if returncode != 0:
+        return False
+    lower = (output or "").lower()
+    if "failed" in lower or "error" in lower or "unable" in lower:
+        return False
+    return True
+
+
+def cmd_pair(adb, as_json, text, host, pair_port, code, connect_port):
+    home = Path.home()
+    d_dir = archive_dir(home)
+
+    if any(v is not None for v in (host, pair_port, code, connect_port)):
+        group = _direct_group(host, pair_port, code, connect_port)
+        if group is None:
+            emit({"status": "error", "error": "bad_args"}, as_json)
+            return EXIT_NEED_INFO
+        groups = [group]
+    elif text is not None:
+        groups = parse_pair_text(text)
+        if not groups:
+            emit({"status": "error", "error": "no_pair_info"}, as_json)
+            return EXIT_FAILED
+    else:
+        emit({"status": "error", "error": "bad_args"}, as_json)
+        return EXIT_NEED_INFO
+
+    any_reachable = False
+    for group in groups:
+        if not tcp_reachable(group["host"], group["pair_port"]):
+            continue
+        any_reachable = True
+
+        pair_addr = format_addr(group["host"], group["pair_port"])
+        rc, output = run_adb(adb, ["pair", pair_addr, group["code"]])
+        if not _adb_pair_succeeded(rc, output):
+            continue
+
+        connect_port = group["connect_port"]
+        if connect_port is None:
+            emit(
+                {
+                    "status": "need_connect_addr",
+                    "host": group["host"],
+                    "pair_port": group["pair_port"],
+                },
+                as_json,
+            )
+            return EXIT_NEED_INFO
+
+        connect_host = group["connect_host"] or group["host"]
+        connect_addr = format_addr(connect_host, connect_port)
+        run_adb(adb, ["connect", connect_addr])
+        devices = list_devices(adb)
+        serial = connected_serial(devices, expected=connect_addr)
+        if serial:
+            save_credentials(adb, home, connect_host, connect_port, serial)
+            emit(
+                {
+                    "status": "connected",
+                    "host": connect_host,
+                    "port": connect_port,
+                    "serial": serial,
+                    "saved": True,
+                },
+                as_json,
+            )
+            return EXIT_OK
+
+    if not any_reachable:
+        emit({"status": "error", "error": "unreachable"}, as_json)
+        return EXIT_UNREACHABLE
+    emit({"status": "error", "error": "pair_failed"}, as_json)
+    return EXIT_FAILED
+
+
+def cmd_save(adb, as_json, host, port, serial):
+    clean_host = normalize_host(host)
+    clean_port = parse_port(port)
+    clean_serial = serial.strip() if isinstance(serial, str) else ""
+    if (
+        not clean_host
+        or clean_port is None
+        or not clean_serial
+        or any(ch.isspace() for ch in clean_serial)
+    ):
+        emit({"status": "error", "error": "bad_args"}, as_json)
+        return EXIT_NEED_INFO
+
+    home = Path.home()
+    save_credentials(adb, home, clean_host, clean_port, clean_serial)
+    emit(
+        {
+            "status": "saved",
+            "host": clean_host,
+            "port": clean_port,
+            "serial": clean_serial,
+        },
+        as_json,
+    )
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# CLI entry
+# ---------------------------------------------------------------------------
+
+
+def _add_json_flag(parser):
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="输出单行 JSON（默认单行 key=value）",
+    )
+
+
+def build_parser():
+    parser = ArgParser(
+        prog="adbd",
+        description="ADBD / AltDusB 无线 ADB 接入 CLI（仅接入：status / connect / pair / save）",
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="输出单行 JSON（默认单行 key=value）"
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_status = sub.add_parser("status", help="查看 adb devices 是否已有在线 device")
+    _add_json_flag(p_status)
+
+    p_connect = sub.add_parser("connect", help="按 ~/.adbd/connection.json 读档重连")
+    _add_json_flag(p_connect)
+
+    p_pair = sub.add_parser("pair", help="解析提示词/参数并执行配对、连接、存凭据")
+    p_pair.add_argument("text", nargs="?", help="altdb「复制给 AI」提示词文本")
+    p_pair.add_argument("--host", help="设备地址（配合 --pair-port/--code）")
+    p_pair.add_argument("--pair-port", dest="pair_port", help="配对端口")
+    p_pair.add_argument("--code", help="6 位配对码（保留前导零）")
+    p_pair.add_argument("--connect-port", dest="connect_port", help="连接端口（可缺）")
+    _add_json_flag(p_pair)
+
+    p_save = sub.add_parser("save", help="存凭据到 ~/.adbd/")
+    p_save.add_argument("--host", help="设备地址")
+    p_save.add_argument("--port", help="连接端口")
+    p_save.add_argument("--serial", help="adb devices 中的设备地址")
+    _add_json_flag(p_save)
+
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except UsageError as exc:
+        if "--json" in argv:
+            print(
+                json.dumps(
+                    {"status": "error", "error": "bad_args", "detail": str(exc)},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+        else:
+            emit({"status": "error", "error": "bad_args"}, False)
+        return EXIT_NEED_INFO
+
+    as_json = bool(getattr(args, "json", False))
+
+    if not args.command:
+        if as_json:
+            print(
+                json.dumps(
+                    {"status": "error", "error": "bad_args", "detail": "missing command"},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+        else:
+            emit({"status": "error", "error": "bad_args"}, False)
+        return EXIT_NEED_INFO
+
+    adb = find_adb()
+    if not adb:
+        emit({"status": "error", "error": "no_adb"}, as_json)
+        return EXIT_NO_ADB
+
+    if args.command == "status":
+        return cmd_status(adb, as_json)
+    if args.command == "connect":
+        return cmd_connect(adb, as_json)
+    if args.command == "pair":
+        return cmd_pair(
+            adb,
+            as_json,
+            text=args.text,
+            host=args.host,
+            pair_port=args.pair_port,
+            code=args.code,
+            connect_port=args.connect_port,
+        )
+    if args.command == "save":
+        return cmd_save(adb, as_json, args.host, args.port, args.serial)
+
+    emit({"status": "error", "error": "bad_args"}, as_json)
+    return EXIT_NEED_INFO
+
+
+if __name__ == "__main__":
+    sys.exit(main())
