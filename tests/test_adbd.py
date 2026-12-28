@@ -400,6 +400,34 @@ class StatusAndConnectTests(AdbdTestCase):
         self.assertEqual(data["error"], "unreachable")
 
 
+    def test_connect_target_success_without_archive(self):
+        target = "127.0.0.1:25600"
+        self.write_state(connect_ok=[target])
+
+        proc = self.run_cli("connect", "--target", target)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = self.parse_kv(proc.stdout)
+        self.assertEqual(data["status"], "connected")
+        self.assertEqual(data["serial"], target)
+        self.assertEqual(data["target"], target)
+        # --target never writes the archive.
+        self.assertFalse((self.home / ".adbd" / "connection.json").exists())
+        self.assertIn(["connect", target], self.read_calls())
+
+    def test_connect_target_unreachable_exit2(self):
+        proc = self.run_cli("connect", "--target", "10.0.0.9:5555")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        data = self.parse_kv(proc.stdout)
+        self.assertEqual(data["error"], "unreachable")
+
+    def test_connect_target_bad_args_exit4(self):
+        proc = self.run_cli("connect", "--target", "10.0.0.9")
+        self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+        data = self.parse_kv(proc.stdout)
+        self.assertEqual(data["error"], "bad_args")
+        self.assertEqual(self.read_calls(), [])
+
+
 class PairTests(AdbdTestCase):
     def test_pair_success_saves_credentials_without_code(self):
         _, port = self.start_listener()

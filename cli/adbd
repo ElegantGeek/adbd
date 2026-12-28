@@ -516,9 +516,31 @@ def cmd_status(adb, as_json):
     return EXIT_NO_STATE
 
 
-def cmd_connect(adb, as_json):
+def cmd_connect(adb, as_json, target=None):
     home = Path.home()
     d_dir = archive_dir(home)
+    if target:
+        parsed = split_host_port(target)
+        if not parsed:
+            emit({"status": "error", "error": "bad_args"}, as_json)
+            return EXIT_NEED_INFO
+        host, port = parsed
+        restore_keys_to_android(d_dir, home)
+        addr = format_addr(host, port)
+        run_adb(adb, ["connect", addr])
+        devices = list_devices(adb)
+        serial = connected_serial(devices, expected=addr)
+        if serial:
+            emit(
+                {"status": "connected", "host": host, "port": port, "serial": serial, "target": addr},
+                as_json,
+            )
+            return EXIT_OK
+        emit(
+            {"status": "error", "error": "unreachable", "host": host, "port": port, "target": addr},
+            as_json,
+        )
+        return EXIT_UNREACHABLE
     connection = load_connection(d_dir)
     if not connection:
         emit({"status": "error", "error": "no_connection"}, as_json)
@@ -708,7 +730,8 @@ def build_parser():
     p_status = sub.add_parser("status", help="查看 adb devices 是否已有在线 device")
     _add_json_flag(p_status)
 
-    p_connect = sub.add_parser("connect", help="按 ~/.adbd/connection.json 读档重连")
+    p_connect = sub.add_parser("connect", help="按 ~/.adbd/connection.json 读档重连，或 --target 直接接入指定地址")
+    p_connect.add_argument("--target", help="接入目标 host:port（不读档、不写存档）")
     _add_json_flag(p_connect)
 
     p_pair = sub.add_parser("pair", help="解析提示词/参数并执行配对、连接、存凭据")
@@ -769,7 +792,7 @@ def main(argv=None):
     if args.command == "status":
         return cmd_status(adb, as_json)
     if args.command == "connect":
-        return cmd_connect(adb, as_json)
+        return cmd_connect(adb, as_json, target=getattr(args, "target", None))
     if args.command == "pair":
         return cmd_pair(
             adb,

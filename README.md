@@ -27,6 +27,9 @@ adbd status [--json]
 # 读档重连：~/.adbd/connection.json -> 缺 key 时从 ~/.adbd/keys 恢复 -> adb connect -> adb devices
 adbd connect [--json]
 
+# 直接接入上游给的地址（不读档、不写存档；不可达 exit 2、参数非法 exit 4）
+adbd connect --target 127.0.0.1:25600 [--json]
+
 # 解析 altdb「复制给 AI」提示词文本（支持多组/乱序/仅配对行）
 adbd pair "配对：adb pair 192.168.1.5:37001 123456
 连接：adb connect 192.168.1.5:37002" [--json]
